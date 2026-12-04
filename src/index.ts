@@ -8,6 +8,8 @@ export import Portkey = client.Portkey;
 export import PORTKEY_GATEWAY_URL = consts.PORTKEY_GATEWAY_URL;
 export import createHeaders = apis.createHeaders;
 export { PortkeyAIRealtimeWS, PorkteyRealtimeWebSocket };
+export { RequestContext } from './requestContext';
+export type { RequestAbortReason } from './requestContext';
 export * as types from './_types';
 
 export default Portkey;

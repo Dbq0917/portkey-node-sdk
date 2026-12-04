@@ -16,6 +16,7 @@ import {
 import { Stream, createResponseHeaders, safeJSON } from './streaming';
 import { castToError, getPlatformProperties, parseBody } from './utils';
 import { VERSION } from './version';
+import { RequestContext } from './requestContext';
 const defaultHttpAgent: Agent = new KeepAliveAgent({
   keepAlive: true,
   timeout: 5 * 60 * 1000,
@@ -59,6 +60,7 @@ type APIResponseProps = {
   response: Response;
   options: FinalRequestOptions;
   responseHeaders: globalThis.Headers;
+  context?: RequestContext;
 };
 
 type PromiseOrValue<T> = T | Promise<T>;
@@ -66,7 +68,7 @@ type PromiseOrValue<T> = T | Promise<T>;
 async function defaultParseResponse<T>(props: APIResponseProps): Promise<T> {
   const { response } = props;
   if (props.options.stream) {
-    return new Stream(response) as any;
+    return new Stream(response, props.context) as any;
   }
 
   const contentType = response.headers.get('content-type');
@@ -77,10 +79,12 @@ async function defaultParseResponse<T>(props: APIResponseProps): Promise<T> {
       getHeaders: () => headers,
     };
 
+    props.context?.dispose();
     return json as T;
   }
 
   const text = await response.text();
+  props.context?.dispose();
   return text as any as T;
 }
 
@@ -92,6 +96,14 @@ function defaultParseHeaders(props: APIResponseProps): Record<string, string> {
     .filter(([key, _]) => key.startsWith(prefix)) // eslint-disable-line @typescript-eslint/no-unused-vars
     .map(([key, value]) => [key.replace(prefix, ''), value]);
   return Object.fromEntries(filteredHeaders);
+}
+
+async function cancelResponseBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // The body may already be closed, errored, or locked by a reader.
+  }
 }
 
 export class APIPromise<T> extends Promise<T> {
@@ -315,33 +327,53 @@ export abstract class ApiClient {
     opts: FinalRequestOptions,
     retryCount = 0
   ): Promise<APIResponseProps> {
+    const context = new RequestContext(opts.signal);
     // Build the request.
-    const { req, url } = this.buildRequest(opts);
+    const { req, url } = this.buildRequest(opts, opts.signal ?? context.signal);
+
+    if (context.abortedByUser) {
+      context.dispose();
+      throw new APIUserAbortError();
+    }
+
     // Make the call to rubeus.
-    const response = await this.fetch(url, req).catch(castToError);
-    // Parse the response and check for errors.
-    if (response instanceof Error) {
-      if (opts.signal?.aborted) {
+    let response: Response;
+    try {
+      response = await this.fetchWithContext(url, req, context);
+    } catch (error) {
+      context.dispose();
+      if (context.abortedByUser) {
         throw new APIUserAbortError();
       }
       if (retryCount < this.maxRetries) {
         return this.request(opts, retryCount + 1);
       }
-      if (response.name === 'AbortError') {
+      const fetchError = castToError(error);
+      if (fetchError.name === 'AbortError') {
         throw new APIConnectionTimeoutError({
-          message: `${response.message} \n STACK: ${response.stack}`,
+          message: `${fetchError.message} \n STACK: ${fetchError.stack}`,
         });
       }
-      throw new APIConnectionError({ cause: response });
+      throw new APIConnectionError({ cause: fetchError });
     }
+
+    // Parse the response and check for errors.
     this.responseHeaders = createResponseHeaders(response.headers);
     if (!response.ok) {
+      if (context.abortedByUser) {
+        await cancelResponseBody(response);
+        context.dispose();
+        throw new APIUserAbortError();
+      }
       if (retryCount < this.maxRetries && this._shouldRetry(response)) {
+        await cancelResponseBody(response);
+        context.dispose();
         return this.request(opts, retryCount + 1);
       }
       const errText = await response.text().catch(() => 'Unknown');
       const errJSON = safeJSON(errText);
       const errMessage = errJSON ? undefined : errText;
+      context.dispose();
       throw this.generateError(
         response.status,
         errJSON,
@@ -350,10 +382,66 @@ export abstract class ApiClient {
       );
     }
     // Receive and format the response.
-    return { response, options: opts, responseHeaders: response.headers };
+    return {
+      response,
+      options: opts,
+      responseHeaders: response.headers,
+      context,
+    };
   }
 
-  buildRequest(opts: FinalRequestOptions): { req: RequestInit; url: string } {
+  private async fetchWithContext(
+    url: string,
+    req: RequestInit,
+    context: RequestContext
+  ): Promise<Response> {
+    if (context.abortedByUser) {
+      throw new APIUserAbortError();
+    }
+
+    let settled = false;
+    const fetchResult = this.fetch(url, req).then(
+      (response) => {
+        if (settled && context.abortedByUser) {
+          void cancelResponseBody(response);
+          return { type: 'late' as const };
+        }
+        return { type: 'response' as const, response };
+      },
+      (error) => {
+        if (settled && context.abortedByUser) {
+          return { type: 'late' as const };
+        }
+        return { type: 'error' as const, error: castToError(error) };
+      }
+    );
+
+    const abortResult = context
+      .whenAborted()
+      .then(() => ({ type: 'abort' as const }));
+    const result = await Promise.race([fetchResult, abortResult]);
+    settled = true;
+
+    if (result.type === 'abort') {
+      throw new APIUserAbortError();
+    }
+    if (result.type === 'error') {
+      throw result.error;
+    }
+    if (result.type === 'response') {
+      if (context.abortedByUser) {
+        await cancelResponseBody(result.response);
+        throw new APIUserAbortError();
+      }
+      return result.response;
+    }
+    throw new APIUserAbortError();
+  }
+
+  buildRequest(
+    opts: FinalRequestOptions,
+    signal: AbortSignal | null | undefined = opts.signal
+  ): { req: RequestInit; url: string } {
     const url = new URL(this.baseURL + opts.path);
     const { method, body, extraHeaders } = opts;
     const reqHeaders: Record<string, string> = {
@@ -374,6 +462,9 @@ export abstract class ApiClient {
     if (method !== 'get' && body !== undefined) {
       req.body = JSON.stringify(parseBody(body));
     }
+    if (signal) {
+      req.signal = signal;
+    }
     return { req: req, url: url.toString() };
   }
 
@@ -385,3 +476,6 @@ export abstract class ApiClient {
     return new APIPromise(this.request({ method, path, ...opts }));
   }
 }
+
+export { RequestContext };
+export type { RequestAbortReason } from './requestContext';

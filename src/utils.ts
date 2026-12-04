@@ -178,28 +178,44 @@ export function initOpenAIClient(client: Portkey) {
         fetchOptions.body &&
         fetchOptions.body.constructor?.name === 'FormData'
       ) {
-        if (fetchOptions.headers instanceof Headers) {
-          fetchOptions.headers.delete('Content-Type');
+        const formHeaders = fetchOptions.headers;
+        if (formHeaders instanceof Headers) {
+          (formHeaders as any).delete('Content-Type');
         } else if (
-          fetchOptions.headers &&
-          'Content-Type' in fetchOptions.headers &&
-          typeof fetchOptions.headers === 'object'
+          formHeaders &&
+          'Content-Type' in formHeaders &&
+          typeof formHeaders === 'object'
         ) {
-          const headers = fetchOptions.headers as Record<string, any>;
+          const headers = formHeaders as Record<string, any>;
           delete headers['Content-Type'];
         }
       }
+
+      const throwIfAborted = () => {
+        const signal = fetchOptions.signal;
+        if (!signal?.aborted) return;
+
+        const reason = signal.reason;
+        if (reason instanceof Error) throw reason;
+
+        const abortError = new Error('Request was aborted.');
+        abortError.name = 'AbortError';
+        throw abortError;
+      };
+
       let isRetrying = false;
       let response: Response | undefined;
       try {
         response = await fetch(url, fetchOptions);
       } catch (error) {
+        throwIfAborted();
         isRetrying = true;
       }
       if (
         isRetrying ||
         (response && !response.ok && client._shouldRetry(response))
       ) {
+        throwIfAborted();
         return await fetch(url, fetchOptions);
       } else if (response) {
         return response;

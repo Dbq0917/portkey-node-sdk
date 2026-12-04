@@ -1,5 +1,6 @@
 import { Fetch } from './baseClient';
 import { APIError } from './error';
+import { RequestContext } from './requestContext';
 
 type Bytes = string | ArrayBuffer | Uint8Array | Buffer | null | undefined;
 
@@ -35,12 +36,41 @@ export const createResponseHeaders = (
 };
 
 export class Stream<Item> implements AsyncIterable<Item> {
+  readonly controller: AbortController;
+
   private response: Response;
   private decoder: SSEDecoder;
+  private context: RequestContext;
+  private bodyAbortListener: (() => void) | undefined;
 
-  constructor(response: Response) {
+  constructor(
+    response: Response,
+    context?: RequestContext | AbortSignal | null
+  ) {
     this.response = response;
     this.decoder = new SSEDecoder();
+    this.context =
+      context instanceof RequestContext
+        ? context
+        : new RequestContext(context as AbortSignal | null | undefined);
+    this.controller = this.context.controller;
+    this.bodyAbortListener = () => {
+      void cancelStreamBody(this.response);
+    };
+    if (this.context.signal.aborted) {
+      this.bodyAbortListener();
+    } else {
+      this.context.signal.addEventListener('abort', this.bodyAbortListener, {
+        once: true,
+      });
+    }
+  }
+
+  private removeBodyAbortListener(): void {
+    if (this.bodyAbortListener) {
+      this.context.signal.removeEventListener('abort', this.bodyAbortListener);
+      this.bodyAbortListener = undefined;
+    }
   }
 
   private async *iterMessages(): AsyncGenerator<
@@ -53,21 +83,38 @@ export class Stream<Item> implements AsyncIterable<Item> {
     }
     const lineDecoder = new LineDecoder();
 
-    const iter = readableStreamAsyncIterable<Bytes>(this.response.body);
-    for await (const chunk of iter) {
-      for (const line of lineDecoder.decode(chunk)) {
+    const iter = readableStreamAsyncIterable<Bytes>(
+      this.response.body,
+      this.context.signal
+    );
+    try {
+      for await (const chunk of iter) {
+        if (this.context.signal.aborted) return;
+        for (const line of lineDecoder.decode(chunk)) {
+          if (this.context.signal.aborted) return;
+          const sse = this.decoder.decode(line);
+          if (sse) yield sse;
+        }
+      }
+
+      if (this.context.signal.aborted) return;
+      for (const line of lineDecoder.flush()) {
+        if (this.context.signal.aborted) return;
         const sse = this.decoder.decode(line);
         if (sse) yield sse;
       }
-    }
-
-    for (const line of lineDecoder.flush()) {
-      const sse = this.decoder.decode(line);
-      if (sse) yield sse;
+    } catch (error) {
+      if (this.context.signal.aborted) return;
+      throw error;
+    } finally {
+      await iter.return?.();
+      this.removeBodyAbortListener();
+      this.context.dispose();
     }
   }
 
   async *[Symbol.asyncIterator](): AsyncIterator<Item, any, undefined> {
+    let completed = false;
     try {
       for await (const sse of this.iterMessages()) {
         if (sse.data.startsWith('[DONE]')) {
@@ -110,9 +157,19 @@ export class Stream<Item> implements AsyncIterable<Item> {
           );
         }
       }
+      completed = true;
     } catch (e) {
-      if (e instanceof Error && e.name === 'AbortError') return;
+      if (
+        this.context.signal.aborted ||
+        (e instanceof Error && e.name === 'AbortError')
+      ) {
+        return;
+      }
       throw e;
+    } finally {
+      if (!completed && !this.context.signal.aborted) {
+        this.context.abort('transport');
+      }
     }
   }
 }
@@ -178,7 +235,7 @@ class SSEDecoder {
  *
  * https://github.com/encode/httpx/blob/920333ea98118e9cf617f246905d7b202510941c/httpx/_decoders.py#L258
  */
-class LineDecoder {
+export class LineDecoder {
   // prettier-ignore
   static NEWLINE_CHARS = new Set(["\n", "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]);
   static NEWLINE_REGEXP = /\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]/g;
@@ -232,9 +289,27 @@ class LineDecoder {
 
   decodeText(bytes: Bytes): string {
     if (bytes == null) return '';
-    if (typeof bytes === 'string') return bytes;
+    if (typeof bytes === 'string') {
+      const trailing = this.textDecoder ? this.textDecoder.decode() : '';
+      return trailing + bytes;
+    }
 
-    // Node:
+    // Keep a single decoder instance per stream so that a multi-byte UTF-8
+    // character split across two chunks is completed by the next chunk.
+    if (typeof TextDecoder !== 'undefined') {
+      if (bytes instanceof Uint8Array || bytes instanceof ArrayBuffer) {
+        this.textDecoder ??= new TextDecoder('utf8');
+        return this.textDecoder.decode(bytes, { stream: true });
+      }
+
+      throw new Error(
+        `Unexpected: received non-Uint8Array/ArrayBuffer (${
+          (bytes as any).constructor.name
+        }) in a web platform. Please report this error.`
+      );
+    }
+
+    // Node without a global TextDecoder: Buffer can only decode full chunks.
     if (typeof Buffer !== 'undefined') {
       if (bytes instanceof Buffer) {
         return bytes.toString();
@@ -248,26 +323,19 @@ class LineDecoder {
       );
     }
 
-    // Browser
-    if (typeof TextDecoder !== 'undefined') {
-      if (bytes instanceof Uint8Array || bytes instanceof ArrayBuffer) {
-        this.textDecoder ??= new TextDecoder('utf8');
-        return this.textDecoder.decode(bytes);
-      }
-
-      throw new Error(
-        `Unexpected: received non-Uint8Array/ArrayBuffer (${
-          (bytes as any).constructor.name
-        }) in a web platform. Please report this error.`
-      );
-    }
-
     throw new Error(
       'Unexpected: neither Buffer nor TextDecoder are available as globals. Please report this error.'
     );
   }
 
   flush(): string[] {
+    if (this.textDecoder) {
+      const trailing = this.textDecoder.decode();
+      if (trailing) {
+        this.buffer.push(trailing);
+      }
+    }
+
     if (!this.buffer.length && !this.trailingCR) {
       return [];
     }
@@ -292,32 +360,195 @@ function partition(str: string, delimiter: string): [string, string, string] {
   return [str, '', ''];
 }
 
+async function cancelStreamBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // The body may already be locked by the stream reader.
+  }
+}
+
 /**
  * Most browsers don't yet have async iterable support for ReadableStream,
  * and Node has a very different way of reading bytes from its "ReadableStream".
  *
  * This polyfill was pulled from https://github.com/MattiasBuelens/web-streams-polyfill/pull/122#issuecomment-1627354490
  */
-function readableStreamAsyncIterable<T>(stream: any): AsyncIterableIterator<T> {
-  if (stream[Symbol.asyncIterator]) return stream;
+function readableStreamAsyncIterable<T>(
+  stream: any,
+  signal?: AbortSignal
+): AsyncIterableIterator<T> {
+  const doneResult: IteratorResult<T, undefined> = {
+    done: true,
+    value: undefined,
+  };
 
-  const reader = stream.getReader();
+  if (stream && typeof stream.getReader === 'function') {
+    const reader = stream.getReader();
+    let released = false;
+    let closed = false;
+    let cancellation: Promise<unknown> | undefined;
+    let abortResolve: (() => void) | undefined;
+    const abortPromise = new Promise<void>((resolve) => {
+      abortResolve = resolve;
+    });
+
+    const release = () => {
+      if (released) return;
+      released = true;
+      try {
+        reader.releaseLock();
+      } catch {
+        // The reader may already have been released by the stream.
+      }
+    };
+
+    const cancel = () => {
+      if (closed) {
+        release();
+        return Promise.resolve();
+      }
+      if (!cancellation) {
+        try {
+          cancellation = Promise.resolve(reader.cancel()).then(
+            () => undefined,
+            () => undefined
+          );
+        } catch {
+          cancellation = Promise.resolve();
+        }
+      }
+      return cancellation;
+    };
+
+    const onAbort = () => {
+      void cancel();
+      release();
+      abortResolve?.();
+      abortResolve = undefined;
+    };
+    const removeAbortListener = () => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener('abort', onAbort, { once: true });
+        if (signal.aborted) onAbort();
+      }
+    }
+
+    return {
+      async next() {
+        if (signal?.aborted) {
+          void cancel();
+          release();
+          return doneResult;
+        }
+
+        try {
+          const result: any = await Promise.race([
+            reader.read().then((value: any) => ({ type: 'read', value })),
+            abortPromise.then(() => ({ type: 'abort' })),
+          ]);
+
+          if (result.type === 'abort' || signal?.aborted) {
+            void cancel();
+            release();
+            return doneResult;
+          }
+
+          const value = result.value;
+          if (value?.done) {
+            closed = true;
+            removeAbortListener();
+            release();
+          }
+          return value;
+        } catch (error) {
+          removeAbortListener();
+          if (signal?.aborted) {
+            void cancel();
+            release();
+            return doneResult;
+          }
+          release();
+          throw error;
+        }
+      },
+      async return() {
+        removeAbortListener();
+        const pendingCancellation = cancel();
+        if (!signal?.aborted) {
+          await pendingCancellation;
+        }
+        release();
+        return doneResult;
+      },
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+    };
+  }
+
+  const iterator = stream[Symbol.asyncIterator]();
+  let abortResolve: (() => void) | undefined;
+  const abortPromise = new Promise<void>((resolve) => {
+    abortResolve = resolve;
+  });
+  const removeAbortListener = () => {
+    if (signal) signal.removeEventListener('abort', onAbort);
+  };
+  const onAbort = () => {
+    try {
+      const returned = iterator.return?.();
+      if (returned) {
+        Promise.resolve(returned).catch(() => undefined);
+      }
+    } catch {
+      // The stream is being torn down; there is nothing else to clean up.
+    }
+    abortResolve?.();
+    abortResolve = undefined;
+  };
+
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) onAbort();
+    }
+  }
+
   return {
     async next() {
+      if (signal?.aborted) return doneResult;
       try {
-        const result = await reader.read();
-        if (result?.done) reader.releaseLock(); // release lock when stream becomes closed
-        return result;
-      } catch (e) {
-        reader.releaseLock(); // release lock when stream becomes errored
-        throw e;
+        const result: any = await Promise.race([
+          iterator.next().then((value: any) => ({ type: 'read', value })),
+          abortPromise.then(() => ({ type: 'abort' })),
+        ]);
+        if (result.type === 'abort' || signal?.aborted) {
+          return doneResult;
+        }
+        if (result.value?.done) removeAbortListener();
+        return result.value;
+      } catch (error) {
+        removeAbortListener();
+        if (signal?.aborted) return doneResult;
+        throw error;
       }
     },
     async return() {
-      const cancelPromise = reader.cancel();
-      reader.releaseLock();
-      await cancelPromise;
-      return { done: true, value: undefined };
+      removeAbortListener();
+      const returned = iterator.return?.();
+      if (!signal?.aborted) {
+        await returned;
+      }
+      return doneResult;
     },
     [Symbol.asyncIterator]() {
       return this;
