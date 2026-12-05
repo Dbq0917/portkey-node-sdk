@@ -8,6 +8,8 @@
   "repository": "github:Portkey-AI/portkey-node-sdk",
   "scripts": {
     "test": "jest",
+    "test:reliability": "jest tests/reliability --coverage=false",
+    "example:health-ledger": "ts-node examples/healthLedger.ts",
     "build": "bash ./build",
     "format:check": "prettier --check \"src/**/*.ts\"",
     "format": "prettier --write \"src/**/*.ts\"",

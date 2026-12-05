@@ -9,5 +9,6 @@ export import PORTKEY_GATEWAY_URL = consts.PORTKEY_GATEWAY_URL;
 export import createHeaders = apis.createHeaders;
 export { PortkeyAIRealtimeWS, PorkteyRealtimeWebSocket };
 export * as types from './_types';
+export * from './reliability';
 
 export default Portkey;
